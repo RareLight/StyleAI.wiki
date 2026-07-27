@@ -18,7 +18,7 @@ StyleAI adds a backend-powered AI layer to Lightroom Classic. It helps you:
 - Run image culling on selections or the current view and create result collections for fast review
 - Re-import generated metadata back into Lightroom
 
-The plugin is designed to work with local and cloud providers, while keeping Lightroom as your main workspace.
+The plugin uses locally running open-weights models through Ollama or LM Studio while keeping Lightroom as your main workspace.
 
 ---
 
@@ -68,10 +68,6 @@ The plugin is designed to work with local and cloud providers, while keeping Lig
 
 - Adobe Lightroom Classic (supported by plugin SDK settings)
 - StyleAI backend server reachable from Lightroom
-- Optional API keys depending on provider:
-  - Gemini
-  - OpenAI / ChatGPT
-  - Vertex AI (project + location)
 
 ---
 
@@ -80,7 +76,7 @@ The plugin is designed to work with local and cloud providers, while keeping Lig
 1. Build or download the plugin package.
 2. In Lightroom Classic, open `File -> Plug-in Manager`.
 3. Click `Add` and select the `StyleAI.lrdevplugin` folder.
-4. Configure server URL and provider settings in plugin preferences.
+4. Configure local Ollama or LM Studio provider settings in plugin preferences.
 
 ---
 
@@ -100,42 +96,13 @@ Notes:
 
 - Migration is incremental and skips photos that are not indexed in backend.
 - Existing migrated entries are skipped automatically.
-- Main embeddings, vertex embeddings, and face references are migrated.
+- Main embeddings and face references are migrated.
 
 ---
 
-## Breaking Change: Cross-Catalog Backend (Soft State, No Deletion)
+## Catalog-local storage
 
-When using a **shared remote backend** with multiple Lightroom catalogs, the backend no longer deletes photo data when a photo is removed from one catalog. Instead it only marks that catalog as no longer “having” that photo (**catalog_ids**). Other catalogs that still have the photo keep seeing it.
-
-### What the plugin does
-
-- Sends a stable **catalog_id** with all index and read requests so the backend can scope data per catalog.
-- **Sync cleanup**: When you run “Remove missing photos from index” (or the equivalent), the plugin calls the backend to **disassociate** this catalog from photos that are no longer in the current catalog. It does **not** ask the backend to delete those photos.
-- **Claim photos**: So that existing indexed photos are visible to this catalog under the new behavior, the plugin runs an automatic one-time “claim” on first use: it tells the backend to add this catalog’s **catalog_id** to all photos that are currently in the catalog. This runs in the background once per catalog; no dialog.
-
-### Manual “Claim photos for this catalog”
-
-In `Plug-in Manager -> StyleAI -> Backend Server` you can click **Claim photos for this catalog** to:
-
-- Re-run the claim (e.g. after restoring a backup or re-adding many photos).
-- Manually fix visibility if automatic claim did not run or failed.
-
-This adds the current catalog’s id to the listed photos on the backend; it does not delete any data.
-
----
-
-## Identity Scope Note
-
-The current `photo_id` / hash / derived `canonicalId` strategy is more stable than Lightroom catalog UUIDs, but it is still not guaranteed to be 100% cross-catalog safe in every workflow.
-
-Treat backend identity as best-effort and primarily catalog-scoped for now, especially when:
-
-- the same files exist in multiple Lightroom catalogs
-- files were duplicated, re-exported, or rewritten outside Lightroom
-- the plugin had to fall back to partial file hashes because stable metadata IDs were unavailable
-
-If strict cross-catalog identity is important for your workflow, plan for re-indexing or migration checks when moving photos between catalogs or restoring older databases.
+Each Lightroom catalog owns its adjacent `styleai.db` directory. StyleAI does not support shared databases, remote backends, or cross-catalog record routing. Stable Lightroom UUIDs and photo IDs are retained to repair local catalog mappings.
 
 ---
 
@@ -143,60 +110,10 @@ If strict cross-catalog identity is important for your workflow, plan for re-ind
 
 In the plugin settings dialog you can configure:
 
-- Backend server URL
-- Ollama base URL
-- API keys and Vertex settings
+- Local Ollama and LM Studio model selection
 - Export size and quality used for AI processing
 - Prompt presets
 - Optional CLIP model download for advanced search
-
----
-
-## Google Vertex AI Login (gcloud)
-
-If you want to use Vertex AI from StyleAI, run the login on the machine where the backend server runs.
-
-### macOS
-
-1. Install Google Cloud CLI (if not installed):
-   - [https://cloud.google.com/sdk/docs/install](https://cloud.google.com/sdk/docs/install)
-2. Open Terminal and run:
-
-```bash
-gcloud init
-gcloud config set project YOUR_PROJECT_ID
-gcloud auth application-default login
-```
-
-3. Optional verification:
-
-```bash
-gcloud auth application-default print-access-token
-```
-
-### Windows (PowerShell)
-
-1. Install Google Cloud CLI (if not installed):
-   - [https://cloud.google.com/sdk/docs/install](https://cloud.google.com/sdk/docs/install)
-2. Open **Google Cloud SDK Shell** (or PowerShell with gcloud in PATH) and run:
-
-```powershell
-gcloud init
-gcloud config set project YOUR_PROJECT_ID
-gcloud auth application-default login
-```
-
-3. Optional verification:
-
-```powershell
-gcloud auth application-default print-access-token
-```
-
-### Notes
-
-- `gcloud auth application-default login` creates local Application Default Credentials (ADC) used by the backend.
-- In plugin settings, set `Vertex AI Project ID` and `Vertex AI Location` (for example `us-central1`).
-- For headless/server deployments, prefer a service account with `GOOGLE_APPLICATION_CREDENTIALS`.
 
 ---
 
@@ -217,13 +134,13 @@ If you migrated from legacy UUID-based IDs to `photo_id`:
 
 - The plugin can trigger backend migration from the Plugin Manager UI.
 - Migration uses a progress scope and batch requests.
-- Existing collections (main embeddings, vertex embeddings, faces) are migrated through backend migration endpoints.
+- Existing collections (main embeddings, faces) are migrated through backend migration endpoints.
 
 ---
 
 ## Troubleshooting
 
-- Verify backend connectivity in plugin settings (`backendServerUrl`).
+- Verify the local StyleAI background service is running on loopback port `19819`.
 - Check log files from Plugin Manager (`Show logfile` / copy logs to desktop).
 - If search returns no results, confirm photos were indexed with embeddings.
 - If faces are missing, ensure face processing was enabled during indexing.

@@ -1,71 +1,96 @@
 # StyleAI Architecture & Data Pipelines
 
-StyleAI leverages a split frontend/backend architecture to deliver local-first, privacy-centric AI capabilities to Adobe Lightroom Classic. This document outlines the core data pipelines, the divergence from legacy architectures (like LrGeniusAI), and integration guides for the underlying databases.
+StyleAI is a local-first Adobe Lightroom Classic plugin. The Lua frontend owns
+Lightroom UI and SDK operations; a loopback-only Python service owns image
+analysis, local-model inference, vector retrieval, and catalog-local storage.
+Each Lightroom catalog has exactly one adjacent `styleai.db` and one backend
+process bound to that database.
 
-## 1. System Components
+## Core pipelines
 
-- **Frontend (Lightroom Plugin):** Written in Lua. Responsible for UI, extracting EXIF/develop settings, exporting temporary JPEG proxies, and applying generated recipes/masks via the LrC SDK.
-- **Background Service (Python):** A completely local Python daemon (managed via `uv` and Flask). Handles heavy ML inference (SigLIP2, InsightFace), vector indexing (ChromaDB), structured metadata storage (SQLite), and API routing.
+### Photo analysis and indexing
 
-### Key Architectural Shifts from Legacy Implementations
-1. **Vision Model Upgrade:** We replaced OpenCLIP with **SigLIP2** (`ViT-SO400M-16-SigLIP2-384`) for significantly better dense image understanding and zero-shot lighting classification.
-2. **Predictive ML vs. Generative LLMs:** Legacy implementations relied on LLMs to interpolate edit sliders. StyleAI shifted to mathematically robust ML logic (KNN and Ridge Regression via Scikit-Learn) for applying edits, reserving LLMs purely as a "Creative Fallback."
-3. **Asynchronous Pipelining:** The Python backend uses ThreadPoolExecutors to parallelize CPU preprocessing (decoding, hashing) and GPU/Neural Engine inference, drastically speeding up bulk indexing.
-4. **Catalog Isolation:** A single StyleAI backend can serve multiple `.lrcat` files using soft-state `catalog_ids` tags in ChromaDB.
+1. Lightroom exports bounded JPEG proxies and sends EXIF, keywords, and stable
+   `globalPhotoId` values to the backend.
+2. The backend uses bounded CPU preprocessing and hardware-tiered SigLIP2
+   batches to create 1152-dimensional image embeddings.
+3. Search embeddings are stored in the `image_embeddings` Chroma collection.
+4. Metadata generation uses only locally running open-weights models through
+   Ollama or LM Studio. Requests are batched and serialized so they do not
+   contend with active embedding work for unified memory.
 
----
+### Editing-policy training
 
-## 2. Core Pipelines
+1. `Train AI Style` stores unedited source evidence and the photo's absolute
+   Lightroom Develop target in the isolated `edit_training` collection.
+2. Panoramas are excluded. Photos within 10 seconds and SigLIP2 cosine distance
+   0.05 are one burst; the deterministic hero receives weight `1 / burst_size`.
+3. Training is partitioned only by incompatible HDR/profile state. Subject,
+   genre, lighting, camera body, and lens do not create Cartesian style groups.
+4. Lightroom uploads bounded transport chunks without fitting between chunks;
+   one explicit rebuild begins after the complete training run is saved.
+5. Burst-grouped cross-validation selects reduced-rank ridge, weighted PLS, or
+   multi-task Elastic Net independently for each compatible partition.
+6. A mixture using that selected conditional regressor discovers distinct
+   editing responses from target behavior. New photos are assigned using only
+   the universally available image-embedding gate.
+7. Grouped cross-validation adds experts only when they produce a material
+   held-out improvement with adequate support and acceptable ambiguity.
+8. Shrunken hierarchical residual offsets calibrate supported
+   HDR/camera/profile combinations without fragmenting policy identity.
+9. The backend writes a complete inactive generation and versioned `joblib`
+   artifacts, then atomically activates it. Failed or interrupted builds leave
+   the prior active generation intact; successful activation prunes inactive
+   derived generations and stale examples.
 
-### A. Photo Analysis & Indexing Pipeline (Ingestion)
-Builds the foundational search index and metadata repository.
+### ML editing
 
-1. **Lightroom (Client):** Renders a proxy JPEG, extracts EXIF/keywords, and POSTs to `/index_base64`.
-2. **CPU Preprocessing:** Background threads decode the JPEG and calculate an MD5 hash.
-3. **Vision & Face Inference:** 
-   - **SigLIP2:** Extracts a 1152-dimensional dense embedding (categorizing scene lighting and semantics).
-   - **InsightFace:** Extracts 512-dimensional face templates and bounding boxes.
-4. **Storage:** Vectors are pushed to the `photos` and `faces` collections in ChromaDB.
+1. The backend computes the new photo's source embedding and pixel metrics.
+2. Its exact HDR/profile partition selects a policy artifact.
+3. Calibrated multi-medoid source membership either selects one policy or
+   abstains. Competing policies are never blended.
+4. The policy predicts absolute Lightroom targets and clamps every scalar to
+   bounds learned from that policy's examples.
+5. Application interpolates from the photo's current value to the target:
+   `current + strength * (target - current)`. At full strength the result equals
+   the target exactly, regardless of prior edits, and repeated application is
+   idempotent.
 
-### B. Style Training Pipeline
-Allows the system to mathematically learn your personal grading style.
+### Upgrade recommendations
 
-1. **Lightroom (Client):** Evaluates a completed photo edit, extracts the Lightroom Develop settings (Recipe), and sends it to the backend along with the JPEG proxy.
-2. **Exposure Analysis:** The backend uses SigLIP2 to categorize the lighting and extracts raw pixel metrics (`zone_deep_shadows`, `histogram_signature`). 
-3. **Isolated Storage:** The embedding, exposure metrics, and recipe are saved to the **strictly isolated** `training_examples` ChromaDB collection. *This isolation ensures you can safely purge your search index without losing your precious ML training data.*
+1. Each policy retrieves bounded Chroma neighborhoods around multiple visual
+   anchors in one batched query.
+2. Existing training photos, panoramas, incompatible partitions, ambiguous
+   memberships, rejected photos, and near-duplicates are excluded.
+3. Burst representatives are selected deterministically.
+4. Remaining candidates are ranked by policy membership, embedding-only
+   empirical coverage gain, user rating/pick signals, and diversity.
+5. Keywords and local visual tags may provide open-vocabulary explanations
+   after admission. They never determine membership.
 
-### C. AI Editing Pipeline
-Applies predictive edits to new photos.
+## Resource scaling
 
-1. **Lightroom (Client):** Renders a proxy of an *unedited* photo and POSTs to `/edit_base64`.
-2. **Evaluation:** The backend extracts the target's SigLIP2 embedding and exposure metrics.
-3. **Prediction Engine:**
-   - **High Volume (>20 examples):** Bypasses retrieval and uses Ridge Regression/PCA to infer slider values directly from the model.
-   - **Low Volume (<20 examples):** Queries `training_examples` for KNN matches based on visual and exposure distance, mathematically interpolating the resulting recipes.
-   - **Style Override:** Users can explicitly force a specific style profile, bypassing similarity searches.
-   - **Generative Fallback:** If the ML engine has zero confidence, the system falls back to an LLM (if enabled) for a zero-shot creative edit.
+Indexing uses `config.get_index_resource_limits()`. Apple Silicon defaults for
+GPU batch / admission queue / HTTP threads are:
 
----
+- 16 GB unified memory: `8 / 32 / 8`
+- 32 GB unified memory: `12 / 48 / 12`
+- 64 GB or more: `16 / 64 / 16`
 
-## 3. Database Integration Guide
+Local LLM concurrency remains one by default. Increasing concurrent model
+requests usually reduces throughput through GPU context switching and unified
+memory pressure.
 
-This section is for developers writing external tools or agents interacting with StyleAI data.
+## Storage
 
-> [!CAUTION]
-> **READ-ONLY ACCESS REQUIRED**
-> External tools must **never** write, update, or delete records. Database population is strictly managed by the backend. Treat these endpoints as read-only to avoid corruption.
+- `styleai.db/chroma.sqlite3`: Chroma collections, including
+  `image_embeddings`, `edit_training`, and face vectors.
+- `styleai.db/styles.sqlite`: policy generations, versioned examples, model
+  registrations, soft memberships, descriptors, coverage, validation results,
+  and custom policy names.
+- `styleai.db/policy_v2_models/<generation>/`: immutable model artifacts for a
+  generation.
 
-### Vector Store: ChromaDB
-Stores visual embeddings, text metadata, and face templates. Located typically at `~/.gemini/antigravity/StyleAI/db`.
-
-#### Key Collections
-1. `photos`: SigLIP2 embeddings for semantic search. `metadatas` contains `catalog_ids`, keywords, and tags.
-2. `faces`: InsightFace templates linked to `photo_id`.
-3. `training_examples`: **Isolated** collection of SigLIP2 embeddings mapped directly to Lightroom Develop recipes for the Predictive ML engine.
-
-### Relational Store: `styles.sqlite`
-Stores the Auto-Discovered Style Profiles. Located in the same directory as ChromaDB.
-
-#### Schema
-- **`styles` table:** Contains the aggregated mathematical model of a style (e.g., `camera_model`, `mean_exposure_dna`, `develop_variance`).
-- **`style_examples` table:** Junction table linking a `style_id` to the `photo_id`s in ChromaDB that trained it.
+External tools should treat these files as read-only. Search and training
+collections are intentionally isolated; clearing one must not silently erase
+the other.
