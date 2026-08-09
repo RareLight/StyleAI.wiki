@@ -26,11 +26,13 @@ Ollama and LM Studio adapters are used only by optional metadata generation.
 
 ### Photo analysis and indexing
 
-1. Lightroom exports bounded JPEG proxies and sends EXIF, keywords, and stable
-   `globalPhotoId` values to the backend.
-2. The backend uses bounded CPU preprocessing and hardware-tiered SigLIP2
-   batches to create 1152-dimensional image embeddings.
-3. Search embeddings are stored in the `image_embeddings` Chroma collection.
+1. Lightroom sends bounded rendered JPEG proxies, original-file paths, EXIF,
+   keywords, and stable `globalPhotoId` values to the backend.
+2. The backend keeps the rendered proxy for local-LLM metadata but uses the
+   target-independent embedded RAW preview for SigLIP2 when available.
+3. The hardware-tiered SigLIP2 worker stores a 1152-dimensional canonical
+   source embedding plus source fingerprint, provenance, model, preprocessing,
+   schema, and source metrics in the `image_embeddings` Chroma collection.
 4. Metadata generation uses only locally running open-weights models through
    Ollama or LM Studio. Requests are batched and serialized so they do not
    contend with active embedding work for unified memory.
@@ -82,10 +84,11 @@ Ollama and LM Studio adapters are used only by optional metadata generation.
 
 ### ML editing
 
-1. The backend extracts the RAW embedded preview and computes
-   target-independent source embedding/pixel metrics. Missing target-independent
-   evidence forces categorical
-   abstention.
+1. The backend reuses the canonical source embedding and pixel metrics only
+   when their complete source/model/schema stamp matches. A miss safely falls
+   back to RAW-preview extraction and single-photo inference, then atomically
+   refreshes the derived vector. Missing target-independent evidence forces
+   categorical abstention.
 2. A versioned selector proposes HDR first and then one catalog-observed,
    camera-compatible profile conditional on that HDR state. Off and Suggest
    preserve the applicable current state; Auto remains readback-gated. The
@@ -175,8 +178,27 @@ they do not infer quality tiers from arbitrary training-count thresholds.
 Applied-edit evaluation reads inference/event history in bounded, keyset-
 paginated batches. It reports application reliability, explicit outcomes,
 delivered-target corrections, confidence reliability, and per-generation
-Wilson intervals. Generation comparisons are evidence-only and never activate
-models or modify thresholds.
+Wilson intervals. Its v2 contract also reports burst tier coverage, fallbacks,
+policy/partition leakage, per-tier corrections, and geometry disagreement.
+Generation comparisons are evidence-only and never activate models or modify
+thresholds.
+
+Apply My Style submits operation-scoped ordered batches of at most 16 exported
+previews. Candidate construction compares only temporal neighbors within the
+established 10-second and 0.05 cosine-distance ceilings, splits transitive
+components into bounded deterministic windows, and chooses a visual medoid.
+Admission then requires compatible camera/profile evidence, rejects likely
+brackets and panoramas, and verifies each member's independently selected
+policy and effective rendering partition. Each recipe persists its own
+operation, grouping/tier, source-delta, policy-agreement, absolute-target, and
+fallback provenance.
+
+`policy_coherent` members retain their own production prediction. The stricter
+`global_target_reuse` path merges only a versioned scalar allowlist and then
+applies member strength; white balance, sparse/structural targets, geometry,
+profile/HDR, and masks remain member-specific. Exact reuse is release-gated off
+by default. Critical runtime pressure reduces all members to independent
+inference, and the service kill switch restores the independent path.
 
 Local LLM concurrency remains one by default. Increasing concurrent model
 requests usually reduces throughput through GPU context switching and unified
@@ -206,7 +228,8 @@ jobs and derived discovery state are recovered conservatively on next startup.
   Chroma collections.
 - `styleai.db/styles.sqlite`: policy generations, versioned examples, model
   registrations, soft memberships, descriptors, coverage, validation results,
-  custom policy names, immutable edit inferences, and append-only edit events.
+  custom policy names, immutable edit inferences (including operation-scoped
+  burst provenance), and append-only edit events.
 - `styleai.db/policy_v2_models/<generation>/`: immutable model artifacts for a
   generation.
 
