@@ -1,118 +1,256 @@
 # Developer Guide
 
-Welcome to the StyleAI Developer Guide! This document provides upstream maintainers and curious contributors with an overview of the recent massive architectural refactoring, and details on how to build and extend the plugin.
+This guide describes the current StyleAI frontend/backend contract. Repository
+rules in [`AGENTS.md`](../../AGENTS.md) are authoritative.
 
-## 1. Global API Envelope
+## Setup and packages
 
-Every single communication between the Lua plugin and the Python backend is strictly wrapped in a JSON envelope. This ensures the frontend never crashes due to unhandled API changes and allows graceful surfacing of warnings.
+StyleAI requires Python 3.12+ and uses `uv` exclusively:
 
-**Standard Response Format:**
-```json
-{
-  "results": { ... },
-  "error": null,
-  "warning": "Optional warning string that Lightroom should display."
-}
+```sh
+bash scripts/setup-local-uv-env.sh
+cd server
+uv run python scripts/download_models.py
 ```
-*When adding new endpoints to `server/src/routes/`, ALWAYS use the `@api_envelope` decorator (or manually wrap your response).*
 
-## 2. Asynchronous Lua Pipeline (`Pipeline.lua`)
+The checked-in `plugin/StyleAI.lrdevplugin` is the release source and registers
+only the six production workflows. Generate disposable packages without
+changing that manifest:
 
-To ensure Lightroom never hangs during batch processing, we abstracted all photo loops into `components/Pipeline.lua`.
+```sh
+python scripts/package_lrc_plugin.py developer
+python scripts/package_lrc_plugin.py release
+```
 
-**Key Features:**
-- `Pipeline.runSequentialBatch(photos, progressScope, options, processFn)`
-- Automatically wraps your `processFn` in an `LrTasks.pcall` to catch native crashes.
-- Collects and tabulates successes and errors, returning them in a unified summary structure.
-- When building new features that iterate over selected photos, ALWAYS use this pipeline.
+The developer package adds automated tests, benchmarks, edit reconciliation,
+and rendering-state capability checks to Lightroom's Help menu.
 
-## 3. SQLite Schema Migrations (`migrations/`)
+On macOS, `scripts/styleai-installer.sh redeploy` is a source-development tool.
+Lightroom must be stopped. The command stops the recognized StyleAI process on
+port 19819, stages and verifies a complete `StyleAI.lrdevplugin` copy, then
+atomically replaces the Modules copy. On next launch, that development plug-in
+resolves the current checkout's `server/src/styleai_server.py` and starts it
+through `uv`. A packaged release instead launches its bundled backend binary.
 
-StyleAI now uses a custom, lightweight Python migration engine to manage SQLite schema evolution without relying on heavy frameworks like Alembic.
+## Component boundaries
 
-**How to add a database column:**
-1. Create a new Python file in `server/src/migrations/versions/` named `00X_description.py`.
-2. Define a single `def upgrade(conn: sqlite3.Connection):` function.
-3. Use the `conn` object to execute your `ALTER TABLE` statements.
-4. The background service will automatically apply it the next time Lightroom binds.
+- Lua owns Lightroom selection, proxy export, progress, dialogs, catalog
+  metadata, collections, virtual copies, and Develop application.
+- `server/src/routes` owns request validation and response serialization.
+- `server/src/services` owns durable jobs, admission, image processing,
+  persistence, training, policy inference, recommendations, and evaluation.
+- `server/src/providers` contains only local Ollama and LM Studio metadata
+  adapters. Learned editing is LLM-free.
 
-## 4. ML vs LLM Abstraction (`providers/`)
+REST is fixed to `127.0.0.1:19819`. Responses use:
 
-With the shift away from generative models to mathematically robust machine learning for local edits, the architecture is now strictly bifurcated:
+```json
+{"results": {}, "error": null, "warning": null}
+```
 
-- **Predictive ML (Core):** Powered by editing-policy v2: target-behavior mixture discovery, embedding-only source-space gates, burst-grouped estimator selection (reduced-rank ridge, weighted PLS, or multi-task Elastic Net), and shrunken hierarchical camera/profile calibration. It predicts absolute Lightroom targets and abstains on ambiguous membership.
-- **Generative LLMs (Fallback/Metadata):** LLMs are used for zero-shot "Creative" fallback edits and generating semantic metadata (auto-tagging). Providers are restricted to locally running open-weights models through Ollama and LM Studio; do not add cloud providers, API-key storage, or remote backend support.
+New endpoints must preserve this envelope and catalog ownership checks. The
+main API groups are `/initialize`, `/operations`, `/index*`,
+`/metadata/generate_batch`, `/training*`, `/styles*`, `/style_edit*`, `/db*`,
+and service health/lifecycle routes.
 
-## 5. Security & Credentials
+## Catalog identity and storage
 
-- **Backend Binding:** In production, the Flask background service unconditionally binds to `127.0.0.1` to prevent network exposure.
-- **Local-only providers:** Do not add API-key storage, cloud providers, remote backends, or cloud-oriented privacy workarounds.
+The active catalog's parent directory contains `styleai.db`; keep each catalog
+in its own directory. One backend process may bind to only one database path.
+The database contains a generated `catalog_database_id` used to reject backup
+marker mismatches; it is not Lightroom's catalog UUID. Stable global photo IDs
+link Lightroom photos to backend records.
 
-## 6. Observability
+```text
+styleai.db/
+  chroma.sqlite3                  Chroma metadata/index database
+  <Chroma segment files>          image_embeddings and edit_training vectors
+  styles.sqlite                   jobs, policies, reviews, history, ownership
+  policy_v2_models/<generation>/  immutable joblib artifacts
+  evaluation_reports/             local evaluation output when requested
+```
 
-- **Diagnostic Reports:** Instead of asking users to zip up `.log` files, they can click "Generate Diagnostic Report" in the Lightroom Plugin Manager. This uses `TaskDiagnostics.lua` to pull backend `/health` and `/logs`, rendering a beautiful HTML file for instant browser viewing.
+Never join the two Chroma collections implicitly or treat their counts as
+interchangeable. Traverse large collections with `count()` and bounded pages.
 
-## 7. Pitfalls & C-Stack Overflows
+SQLite schema changes use `server/src/migrations/versions/00X_*.py`. Define
+`upgrade(conn)` and keep migrations forward-only and idempotent where practical.
+Packaged builds must include this directory; missing migration modules make a
+clean frozen database unusable.
 
-Lightroom SDK plugins are prone to C-stack overflows if coroutine yields and database transactions are mismanaged.
-- **NEVER yield inside a database transaction:** Do not call `LrTasks.yield()` inside `withWriteAccessDo` or `withPrivateWriteAccessDo` closures. Doing so suspends the Lua coroutine while holding a C-level SQLite transaction lock. The orphaned C-stack frames will rapidly accumulate and crash Lightroom.
-- **The macOS Spin-Lock:** Using the pattern `if MAC_ENV then LrTasks.yield() else LrTasks.sleep(0.1) end` is a dangerous anti-pattern. On macOS, `LrTasks.yield()` without a subsequent sleep does NOT reliably return control to the Lightroom UI loop. During heavy batch processing, this causes C-stack buildup. ALWAYS use `LrTasks.yield(); LrTasks.sleep(0.01)` regardless of OS to guarantee the transaction stack flushes.
-- **Transaction Bloat:** When applying multiple edits or metadata properties to a photo, combine them into a single `withWriteAccessDo` block. Firing multiple sequential database transactions per-photo exponentially increases SQLite overhead and stack pressure during batch operations.
-- **Native `pcall` in Shutdown/Teardown:** Shutdown hooks are the exception: use native `pcall` and non-yielding `os.execute` in `doneFunc`, because Lightroom's async scheduler is unreliable during teardown. Use `LrTasks.pcall` for normal asynchronous plugin work.
+## Lightroom concurrency and teardown
 
-## 8. Python Backend Memory Efficiency
+- Capture target photos before opening a modal dialog.
+- Run long work in `LrTasks.startAsyncTask` and use `LrTasks.pcall` for normal
+  asynchronous error boundaries.
+- Never yield inside `withWriteAccessDo` or `withPrivateWriteAccessDo`. Perform
+  one catalog write transaction per batch.
+- During long loops outside transactions, macOS needs
+  `LrTasks.yield(); LrTasks.sleep(0.01)`.
+- `WorkCoordinator.lua` bounds Lightroom export, backend request, catalog-write,
+  and Develop/UI lanes across simultaneous user workflows.
+- Do not query a newly created collection set in its creation transaction;
+  track it in memory until commit.
 
-When processing images in Python, particularly 1024px JPEGs received from Lightroom:
-- **Lazy Downsampling:** ALWAYS call `image.thumbnail()` BEFORE calling `.convert("RGB")`. Calling `.convert("RGB")` on a full-resolution JPEG forces Pillow to decode and allocate the entire uncompressed 3-channel array in memory (which can consume hundreds of megabytes) before downsizing. `thumbnail()` allows Pillow to decode natively at a lower resolution, drastically reducing RAM footprints.
-- **16-bit TIFF Bracketing:** The AI Edit bracket generation works with 16-bit ProPhoto RGB TIFFs. To prevent Out-Of-Memory (OOM) crashes during concurrent processing, TIFF concurrency is strictly capped to the number of CPU threads via `BRACKET_SEMAPHORE` in `image_processing.py`.
+`ShutdownApp.lua` deliberately calls synchronous `doneFunc` with native
+`pcall` and does nothing else. Lightroom teardown must never wait for HTTP,
+logging, filesystem, tasks, or process launch. The backend unloads idle
+SigLIP2 weights after 10 minutes and exits after 10 request-idle minutes when no
+live operation/admission/index work exists. Explicit developer redeploy uses
+`scripts/server.sh stop`, which cancels, requests shutdown, verifies the port,
+and escalates only against a recognized StyleAI PID.
 
-## 9. Lightroom SDK Layout Quirks
+## Durable operations and resource admission
 
-The Lightroom SDK `LrView` engine has several undocumented layout quirks, particularly when attempting to align different components like `popup_menu` and `simple_list`:
-- **`share()` Truncation:** Using `width = share("groupName")` on mixed components can cause the layout engine to collapse to the narrowest intrinsic width among the shared elements. For example, a `popup_menu` will shrink to the width of its currently selected item, aggressively truncating the contents of a `simple_list` sharing the same width group.
-- **`width_in_chars` on `simple_list`:** The `simple_list` component often completely ignores the `width_in_chars` parameter, collapsing to the natural width of its text content even if `width_in_chars` is generously set.
-- **The Solution:** To guarantee perfectly aligned widths between different UI elements (e.g., centering a dropdown directly above a list), bypass dynamic text-width logic and hardcode an explicit pixel width (`width = 600`). This ensures all components stretch symmetrically regardless of their intrinsic text contents.
+Indexing, metadata, training/discovery, recommendations, and editing create
+catalog-local operation jobs. Each photo has its own state. A backend result
+that still needs a Lightroom metadata or Develop handoff remains nonterminal;
+Lightroom records the final success, failure, or cancellation.
 
-## 10. Editing-Policy Discovery and Recommendations
+Acquire all required resources atomically through
+`services.operations.admission`. Accelerator and local-LLM capacity are
+process-wide, so starting several Lightroom tasks does not multiply model
+concurrency. Indexing and tagging requests queue; local LLM concurrency is one
+by default. Catalog writes are short critical sections. Maintenance uses a
+writer-preferring barrier that drains inference-to-commit work before backup,
+restore, prune, reset, migration, or policy activation.
 
-- Do not restore hard-coded genre buckets, semantic genre caches, or keyword
-  exception ladders. Subject and lighting diversity belong inside conditional
-  policies, not in Cartesian style IDs.
-- Discover policies from differences in absolute edited targets, then require
-  those components to be recognizable from source embeddings and pixel/EXIF
-  evidence alone.
-- Keep only HDR/profile as hard compatibility partitions. Camera body, lens,
-  and other categories use shrunken calibration offsets.
-- Add experts only after grouped held-out validation demonstrates material
-  improvement, adequate effective support, and stable low-ambiguity assignment.
-- Retrieve upgrade candidates from bounded multi-anchor Chroma neighborhoods.
-  Membership precision is an admission gate; coverage and quality only rank
-  candidates that already pass.
-- Exclude panoramas in both training and recommendations through
-  `photo_constraints.is_stitched_panorama`.
+Hardware detection sets startup maxima. Apple Silicon limits account for
+unified memory; the runtime pressure governor can lower CPU, GPU batch,
+in-flight image bytes, and queue use under pressure. Explicit `STYLEAI_*`
+environment values are advanced overrides, not normal product settings.
 
-## 11. Transactional Policy Generations and Absolute Edits
+For Pillow inputs, call `thumbnail()` before `convert("RGB")` to avoid decoding
+a full-resolution RGB allocation. Keep tokenizer fallback separate from vision
+weight loading so model initialization cannot happen twice.
 
-- Build model artifacts under a new inactive generation. Activate only after
-  every model, membership, descriptor, coverage row, and artifact succeeds.
-- Upload Lightroom training data in bounded chunks, then rebuild once after the
-  full transfer. Never refit the complete generation after every chunk.
-- Interrupted startup recovery marks only incomplete builds failed; it never
-  invalidates the prior active generation.
-- Current Lightroom settings are application inputs, never model features.
-  Apply strength as `current + strength * (target - current)`. Full strength
-  must equal the target exactly and be idempotent.
-- Canonically order mixture components before creating deterministic policy
-  IDs. Store user custom names independently of model generations.
+## Prepare Photos and local metadata
 
-## 12. LLM Metadata Generation Anti-Patterns
+Visual analysis creates SigLIP2 embeddings in `image_embeddings`. If analysis
+and metadata are requested together, the photo's embedding must commit before
+its metadata phase begins.
 
-- **Sequential Processing:** Never iterate over items and call `/metadata/generate` sequentially in plugins or scripts. This bypasses the backend's semantic deduplication pipeline (Semantic Clustering) and bottlenecks the GPU, as the LLM processes every image individually. Always batch requests and send them to `/metadata/generate_batch`.
-- **Hard-Failing on Missing Image Cache:** The plugin supports "LLM-only" batch generation, where it relies on existing vision tags in the database to generate metadata, explicitly skipping the expensive JPEG export to the backend cache to save time. The backend endpoints (`/metadata/generate_batch`, `/metadata/generate`) MUST NOT fail with HTTP 400 errors when `image_bytes` are `None`. They must gracefully proceed and generate text-only metadata.
+Lua sends metadata through `/metadata/generate_batch`. Every accepted item
+retains its own image bytes until its own vision inference finishes. Burst or
+similarity information may improve scheduling, but complete keywords, title,
+caption, and alt text must never be cloned between photos. Missing pixels must
+fail closed or use an explicitly text-only operation.
 
-## 13. Test Discipline and Lightroom Smoke Checks
+Ollama uses loopback port 11434. LM Studio starts from loopback port 1234 and
+may be resolved through the SDK's local dynamic-port discovery. Remote/LAN
+hosts are rejected. Debug image capture requires both Debug and Capture inputs,
+is created lazily, and is bounded by group count and bytes.
 
-- **Isolated backend tests:** `server/test/conftest.py` assigns every pytest-xdist worker its own temporary catalog database. Tests must never use an actual catalog path or contact Ollama, LM Studio, or any HTTP service; mock provider and network boundaries explicitly.
-- **Required local checks:** Run `uv run pytest test/`, `uv run ruff check src test`, and `python scripts/validate_lrc_plugin.py` before handing off a change.
-- **Policy and recommendation changes:** Preserve labelled policy-recovery and candidate-admission fixtures, including expected members, ambiguity abstentions, and rejections. Measure target error, membership precision, and cross-policy leakage.
-- **Required Lightroom smoke check:** After changes to Upgrade Assistant, open a real catalog and verify one-style candidate selection, **Show All Candidate Photos**, cancellation, absent/deleted photos, and repeated collection creation. Confirm the Lightroom UI stays responsive and no write transaction yields.
+## Editing-policy training
+
+`Learn From My Edits` accepts RAW/DNG photos, extracts target-independent source
+evidence plus absolute Develop targets, and excludes panoramas. It uploads
+bounded chunks and performs one rebuild only after the complete upload.
+
+Within compatible HDR/profile partitions, burst groups preserve validation
+boundaries. Production chooses among the stable baseline, reduced-rank ridge,
+weighted PLS, and eligible multi-task Elastic Net. Policy identity begins with
+grouped out-of-fold target residual behavior; normalized source embeddings then
+establish whether a component is recognizable. Genre, lighting, keywords,
+camera, and lens do not define styles.
+
+Experts and policy-local residual correction are retained only after material
+held-out improvement with adequate support and stable selective coverage. Large
+validation searches use bounded deterministic burst-safe samples; the selected
+global model still fits all curated examples.
+
+Build a full inactive generation, validate relational rows and artifacts, and
+activate it atomically. A failed build leaves the previous generation active.
+Custom names, recommendation feedback, and edit history are generation-
+independent.
+
+## Rendering state and edit application
+
+HDR and camera profile are separate categorical decisions. Their selectors use
+target-independent embedded RAW previews and catalog-observed, camera-compatible
+profiles. **Suggest** and **Auto** use different gates; Auto requires stricter
+burst-preserving precision/uncertainty evidence, an exact continuous artifact
+for the effective rendering state, and exact Lightroom readback. Profile
+selection conditions on effective HDR.
+
+Auto application writes HDR/profile first, reads it back, and aborts slider
+application on substitution or mismatch. The Lightroom 15.5 Nikon Z7 capability
+study verified custom profile/HDR application and restoration; Undo worked,
+while Redo did not survive the SDK transaction sequence. Do not promise or
+simulate Redo. Use the developer capability spike on disposable virtual copies
+when validating a new Lightroom version, camera/profile family, or unavailable-
+profile behavior.
+
+The policy predicts absolute targets. Application uses
+`current + strength * (target - current)`, so full strength equals the learned
+target and repeated full-strength application is idempotent. Clamp to supported
+Lightroom and learned bounds. Ambiguous membership, missing partitions, or
+insufficient target-independent evidence abstains instead of falling back to an
+LLM or unrelated policy.
+
+## Recommendations and feedback
+
+Recommendation generation runs as a cancellable background operation. One
+batched Chroma query retrieves bounded neighborhoods around policy medoids.
+Hard incompatibilities, existing examples, panoramas, rejected photos,
+near-duplicates, and ambiguous matches are removed before burst deduplication.
+Coverage, diversity, rating, and pick status rank only admitted members.
+
+The Lightroom assistant stores a bounded review snapshot. **Helpful Example**,
+**Fits, But Redundant**, and **Not This Policy** labels are durable evaluation
+evidence; they never change the active model or thresholds automatically.
+
+## Edit history, Undo, and explicit outcomes
+
+Before returning a recipe, the backend stores an immutable inference containing
+generation/policy/schema provenance, modeled keys, pre-edit fingerprint, and
+absolute target. Lightroom appends idempotent application and readback events.
+
+Reconciliation compares only modeled sliders and records observable
+`reverted`/`diverged` states. It does not infer why a state changed or convert
+Undo into a quality label. **Rate Selected AI Edits** explicitly appends
+`accepted`, `rejected`, or `modified_and_kept` with a fresh readback. Rejections
+are preference evidence, never numeric regression targets.
+
+## Quality and performance evaluation
+
+```sh
+cd server
+uv run python scripts/evaluate_editing_policies.py
+uv run python scripts/benchmark_policy_scaling.py
+uv run python scripts/evaluate_catalog_policies.py --db-path /path/to/styleai.db
+uv run python scripts/evaluate_applied_edits.py --db-path /path/to/styleai.db
+uv run python scripts/export_policy_recommendation_reviews.py \
+  --db-path /path/to/styleai.db --output /path/to/reviews.json
+uv run python scripts/calibrate_policy_recommendations.py /path/to/reviews.json
+```
+
+Synthetic fixtures validate mathematical recovery and invariants. Catalog
+evaluation performs burst-safe held-out fitting in memory and does not replace
+the active generation. Recommendation and outcome calibration reports are
+versioned, local, and evaluation-only.
+
+Before handoff, run:
+
+```sh
+bash server/scripts/lint_format.sh
+cd server && uv run pytest test/
+cd .. && python scripts/validate_lrc_plugin.py
+```
+
+Tests must use isolated temporary databases and mocked network/provider
+boundaries. For UI/catalog changes, build the developer plug-in, run its
+Lightroom tests, and follow `docs/UI_HUMAN_TEST_MATRIX.md` in a disposable
+catalog.
+
+## Release and documentation discipline
+
+The release workflow syncs the locked `uv` environment, freezes the backend
+with PyInstaller, includes OpenCLIP package data and migration modules, and
+packages it beside the Lightroom plug-in. A clean-database frozen-backend smoke
+test is required when dependency, migration, spec, or launch behavior changes.
+
+Wiki sources live in `docs/wiki`. `Project-README.md` is generated from the root
+README; run `bash scripts/build-wiki-pages.sh` after changing it. Keep all five
+translation files synchronized and report any required Lightroom action after
+changing data, features, or learned-model contracts.
