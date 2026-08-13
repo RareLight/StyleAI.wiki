@@ -92,13 +92,19 @@ clean frozen database unusable.
 - Do not query a newly created collection set in its creation transaction;
   track it in memory until commit.
 
-`ShutdownApp.lua` deliberately calls synchronous `doneFunc` with native
-`pcall` and does nothing else. Lightroom teardown must never wait for HTTP,
-logging, filesystem, tasks, or process launch. The backend unloads idle
-SigLIP2 weights after 10 minutes and exits after 10 request-idle minutes when no
-live operation/admission/index work exists. Explicit developer redeploy uses
+StyleAI deliberately does not register `LrShutdownApp`. Lightroom 15.5 can
+deadlock while dispatching a shutdown callback's completion function, even when
+the callback performs no cleanup. The backend unloads idle SigLIP2 weights
+after 10 minutes and exits after 10 request-idle minutes when no live
+operation/admission/index work exists. Explicit developer redeploy uses
 `scripts/server.sh stop`, which cancels, requests shutdown, verifies the port,
 and escalates only against a recognized StyleAI PID.
+
+On macOS, the copied development plug-in submits the virtualenv Python backend
+directly to `launchd` with a unique job label. This keeps the backend lifetime
+and signal ownership independent of Lightroom. The backend also converts
+`SIGTERM` into its bounded shutdown path so a process-manager stop records
+session state and removes only its owned lifecycle markers.
 
 ## Durable operations and resource admission
 
@@ -114,6 +120,20 @@ concurrency. Indexing and tagging requests queue; local LLM concurrency is one
 by default. Catalog writes are short critical sections. Maintenance uses a
 writer-preferring barrier that drains inference-to-commit work before backup,
 restore, prune, reset, migration, or policy activation.
+
+Plug-In Manager's Data & Recovery controls add a UI-level single-flight guard:
+export, restore, and prune disable together before asynchronous work starts and
+report completion through both a temporary Lightroom bezel and a durable inline
+summary. File/archive selection and destructive confirmation run while Plug-In
+Manager owns focus so macOS cannot hide them behind the parent window. Backend
+maintenance admission remains authoritative.
+
+Training operation fingerprints use the sorted, complete deduplicated source-ID
+set plus an explicit fingerprint schema, scope, and force-retrain state. The
+fingerprint includes examples preflight currently considers complete, while job
+items contain only examples that actually need work. Training keeps coalescing
+disabled, so the fingerprint provides deterministic audit/retry identity without
+attaching two active training requests to one job.
 
 Hardware detection sets startup maxima. Apple Silicon limits account for
 unified memory; the runtime pressure governor can lower CPU, GPU batch,
