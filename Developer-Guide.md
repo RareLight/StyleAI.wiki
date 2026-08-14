@@ -13,17 +13,64 @@ cd server
 uv run python scripts/download_models.py
 ```
 
-The checked-in `plugin/StyleAI.lrdevplugin` is the release source and registers
-only the six production workflows. Generate disposable packages without
-changing that manifest:
+The checked-in `plugin/StyleAI.lrdevplugin` is the canonical deployed source.
+It registers normal photography workflows under **File → Plug-in Extras** and
+support/developer workflows under **Help → Plug-in Extras**. No toggle,
+separate development plug-in, or separate database is required. Diagnostic
+image capture remains an individual opt-in under Plug-in Manager → StyleAI →
+Diagnostics and defaults off.
+
+Generate a disposable package when needed with:
 
 ```sh
-python scripts/package_lrc_plugin.py developer
 python scripts/package_lrc_plugin.py release
 ```
 
-The developer package adds automated tests, benchmarks, edit reconciliation,
-and rendering-state capability checks to Lightroom's Help menu.
+### Local metadata model benchmark
+
+**Help → Plug-in Extras → Developer: Benchmark Local LLM Tagging &
+Metadata...** is a non-persisting evaluation harness. Select a representative
+photo set before opening it, choose
+one or more locally available Ollama or LM Studio vision models, and hold the
+prompt and generation settings constant across the run. StyleAI creates a
+uniquely named collection under **StyleAI → Benchmarks** so the evaluated set
+can be revisited without changing Lightroom's active source.
+
+Use 24–32 varied photos for a normal comparison; eight is adequate for a smoke
+test, while larger sets are better reserved for final long-run validation. The
+dialog shows measured requests, excluded warm-ups, and total model calls, and
+asks for confirmation above 32 photos. It never truncates or samples the frozen
+Lightroom selection silently.
+
+Do not confuse this with **Developer: Benchmark Indexing Throughput (256+
+Photos)...**. That older utility deliberately needs a much larger set to
+saturate Lightroom preview, embedding, worker, and batch pipelines; it does not
+call a local LLM.
+
+The workflow prepares each 1024-pixel Lightroom proxy once and reuses those
+exact bytes for every model. It performs an optional excluded warm-up request,
+runs models successively with effective LLM concurrency one, records normalized
+metadata and timing per photo, and uses a catalog-local `metadata_benchmark`
+operation for cancellation. It does not write generated titles, captions, alt
+text, or keywords to Lightroom or either Chroma collection.
+
+Reports are revealed from:
+
+```text
+styleai.db/evaluation_reports/llm-metadata-<timestamp>/
+  manifest.json
+  results.jsonl
+  comparison.csv
+  summary.csv
+  report.html
+```
+
+The manifest records the prompt, fixed settings, model order, stable photo IDs,
+proxy dimensions, and runtime versions without absolute source paths or image
+bytes. `results.jsonl` is flushed incrementally, so canceled and partially
+failed runs remain inspectable. Human verification should compare the proxy
+hash repeated for a photo across models and confirm catalog/Chroma metadata is
+unchanged.
 
 On macOS, `scripts/styleai-installer.sh redeploy` is a source-development tool.
 Lightroom must be stopped. The command stops the recognized StyleAI process on
@@ -169,8 +216,8 @@ for service shutdown.
 
 Ollama uses loopback port 11434. LM Studio starts from loopback port 1234 and
 may be resolved through the SDK's local dynamic-port discovery. Remote/LAN
-hosts are rejected. Debug image capture requires both Debug and Capture inputs,
-is created lazily, and is bounded by group count and bytes.
+hosts are rejected. Diagnostic image capture requires the explicit Capture
+opt-in, is created lazily, and is bounded by group count and bytes.
 
 ## Editing-policy training
 
