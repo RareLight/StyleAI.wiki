@@ -13,6 +13,12 @@ cd server
 uv run python scripts/download_models.py
 ```
 
+The setup script installs a uv-managed Python in `server/.python-managed` and
+creates `server/.venv` from `uv.lock`, including development dependencies. It
+does not require Conda or system Python. The venv references that local Python;
+keep both directories together and rerun the setup script after moving the
+checkout. Both are ignored by Git. Use `--no-dev` for runtime dependencies only.
+
 The checked-in `plugin/StyleAI.lrdevplugin` is the canonical deployed source.
 It registers normal photography workflows under **File → Plug-in Extras** and
 support/developer workflows under **Help → Plug-in Extras**. No toggle,
@@ -54,6 +60,45 @@ metadata and timing per photo, and uses a catalog-local `metadata_benchmark`
 operation for cancellation. It does not write generated titles, captions, alt
 text, or keywords to Lightroom or either Chroma collection.
 
+LM Studio speculative benchmarking separates three package types. A **full
+draft model** is a complete smaller model passed through LM Studio's ordinary
+draft API; StyleAI filters known format mismatches and asks LM Studio to make the
+final vocabulary compatibility check. An **integrated-MTP GGUF** owns its
+NextN/MTP tensors and LM Studio activates them automatically while loading the
+target, so StyleAI sends an ordinary inference request without a `draftModel`
+override. Standalone `mtp-*` sidecars are not exposed as ordinary drafts because
+the public LM Studio SDK cannot verify or configure their target-specific load
+relationship safely. An MLX package merely containing `MTP` in its name is
+labelled unverified rather than being assumed compatible.
+
+Before exporting proxies, the benchmark performs a non-inference preflight and
+rejects known-invalid modes, missing models, target=self pairs, cross-format
+pairs, reported vocabulary mismatches, and automatic MTP on targets not
+identified as integrated-MTP GGUFs. Unknown full-draft compatibility may proceed
+to an excluded warm-up, and measured full-draft requests run only when LM Studio
+reports actual draft-token activity. Integrated MTP does not require those
+statistics because LM Studio may not expose counters for runtime-managed MTP.
+When counters exist, the report records the effective mode as `automatic_mtp`
+and marks activity on that vision request as observed. Without counters, the
+metadata result remains valid, but the effective mode and request-level activity
+are `unknown` with verification status `runtime_managed_unreported`; the report
+does not claim that MTP ran.
+
+StyleAI never sends an integrated head or MTP sidecar through prediction-time
+`draftModel`. It also does not claim an MTP-off comparison when LM Studio exposes
+no reliable disable control for an integrated GGUF. Reports record requested and
+effective speculation modes, automatic versus explicit-draft configuration,
+requested/used draft identity, token statistics when exposed, classified model
+load failures, and preflight evidence. Draft-only artifacts remain excluded from
+the normal vision-model selector.
+
+Direct `mlx-vlm` fallback is intentionally not automatic. A future opt-in
+provider must be installed in StyleAI's managed environment rather than imported
+from LM Studio's private runtime, run under the same process-wide local-LLM and
+accelerator admission claim, use local model paths only, and isolate blocking
+generation in a terminable worker process. This avoids silently loading a second
+copy of a large model after LM Studio has already consumed accelerator memory.
+
 Reports are revealed from:
 
 ```text
@@ -75,6 +120,16 @@ processing, uses `LrFileUtils` rather than restricted standard-Lua filesystem
 calls, and records its implementation version in the manifest. Malformed model
 responses and unexpected Lua errors fail with an actionable benchmark dialog;
 they do not write generated metadata to Lightroom.
+
+`summary.csv` uses explicit units for end-to-end throughput and latency:
+photos/minute, images/second, seconds/image, photos/hour, projected hours for
+1,000 and 10,000 photos, mean/median/p90/p95, standard deviation, and coefficient
+of variation. These photo-level rates are the primary cross-backend comparison.
+Token throughput remains available but is backend-specific. Each JSONL and CSV
+result also contains deterministic contract checks for requested-field presence,
+the 12-keyword limit, exact normalized duplicates, forbidden placeholders, text
+length, and caption/alt-text lexical overlap. These checks describe output
+discipline only; they are not visual-correctness or semantic-quality scores.
 
 On macOS, `scripts/styleai-installer.sh redeploy` is a source-development tool.
 Lightroom must be stopped. The command stops the recognized StyleAI process on
@@ -157,17 +212,32 @@ clean frozen database unusable.
 
 StyleAI deliberately does not register `LrShutdownApp`. Lightroom 15.5 can
 deadlock while dispatching a shutdown callback's completion function, even when
-the callback performs no cleanup. The backend unloads idle SigLIP2 weights
-after 10 minutes and exits after 10 request-idle minutes when no live
-operation/admission/index work exists. Explicit developer redeploy uses
-`scripts/server.sh stop`, which cancels, requests shutdown, verifies the port,
-and escalates only against a recognized StyleAI PID.
+the callback performs no cleanup. A plug-in launched backend runs with
+`--lightroom-managed`: it verifies a Lightroom Classic owner process before
+binding catalog state, then an independent watcher rechecks that pinned owner
+every second and exits when it disappears — even while work is live. Shutdown
+is bounded: cancellation is set immediately, a cleanup worker makes a
+best-effort pass at interrupted session state and owned markers, and a deadline
+thread force-exits the process after five seconds plus a short response flush;
+a marker that outlives the deadline is retained for conservative recovery.
+Managed backends load SigLIP2 lazily on first use. Manually started backends
+keep the idle fallback: unload idle SigLIP2 weights after 10 minutes and exit
+after 10 request-idle minutes when no live operation/admission/index work
+exists.
+Explicit developer redeploy uses `scripts/server.sh stop`, which cancels,
+requests shutdown, verifies the port, and escalates only against a recognized
+StyleAI PID.
 
-On macOS, the copied development plug-in submits the virtualenv Python backend
-directly to `launchd` with a unique job label. This keeps the backend lifetime
-and signal ownership independent of Lightroom. The backend also converts
-`SIGTERM` into its bounded shutdown path so a process-manager stop records
-session state and removes only its owned lifecycle markers.
+On macOS, the plug-in writes a one-shot `launchd` job plist into the catalog
+folder and bootstraps it with a unique label (`RunAtLoad=true`,
+`KeepAlive=false`) for the development virtualenv, `uv run`, and
+packaged-binary variants alike. This
+keeps the backend lifetime and signal ownership independent of Lightroom while
+passing the exact catalog `--db-path` and `--lightroom-managed` on every
+launch; nothing restarts the service automatically, so **Repair** performs an
+explicit shutdown plus start. The backend also converts `SIGTERM` into its
+bounded shutdown path so a process-manager stop records session state and
+removes only its owned lifecycle markers.
 
 ## Durable operations and resource admission
 
@@ -344,6 +414,12 @@ are preference evidence, never numeric regression targets.
 
 ## Quality and performance evaluation
 
+The same applied-edit assessment is available inside Lightroom through
+**Help > Plug-in Extras > Developer: Evaluate Applied Edit Quality...**. The
+Lightroom command and CLI below share one evaluator and write reusable,
+versioned reports under `styleai.db/evaluation_reports`. Both paths are
+evaluation-only: they do not retrain, change thresholds, or activate a policy.
+
 ```sh
 cd server
 uv run python scripts/evaluate_editing_policies.py
@@ -362,6 +438,18 @@ versioned, local, and evaluation-only. Applied-edit quality schema v2 includes
 burst tier coverage, fallback reasons, policy/partition leakage, geometry
 disagreement, and per-tier delivered-target corrections.
 
+### Developer style-refinement spike
+
+**Developer: Test Style Refinement...** is currently limited to QR-1/CV-1
+evidence collection. Prepare two disposable virtual copies carrying the same
+tracked StyleAI inference ID for every comparison, select all prepared copies,
+and run the command from **Help > Plug-in Extras**. Quick Refinement compares
+two bounded strengths along the existing learned target direction. Correction
+Validation admits only a fresh readback matching an explicit Modified-and-Kept
+outcome. The command restores both copies after each modal comparison and saves
+choices locally; it does not build or activate a refined model yet. Do not use
+originals or retained working copies for this developer gate.
+
 Before handoff, run:
 
 ```sh
@@ -379,8 +467,22 @@ catalog.
 
 The release workflow syncs the locked `uv` environment, freezes the backend
 with PyInstaller, includes OpenCLIP package data and migration modules, and
-packages it beside the Lightroom plug-in. A clean-database frozen-backend smoke
-test is required when dependency, migration, spec, or launch behavior changes.
+packages it beside the Lightroom plug-in, and smoke-tests the frozen backend
+against a disposable database. A push to `dev` or a manual workflow run uploads
+ZIP artifacts; a `v*` tag creates a draft GitHub release after both builds pass.
+Tag versions must match the checked-in plug-in, backend, and project versions;
+prerelease suffixes are allowed. Review and publish the draft separately. To
+bundle any already frozen backend:
+
+```sh
+python scripts/package_release.py --backend dist/styleai-server --platform macos-arm64 --version build-identifier
+```
+
+Use `windows-x64` on Windows. The command produces a ZIP and SHA-256 file in
+`dist/release`; run it on the target platform after building that platform's
+backend. Release archives contain the canonical plug-in, backend, installation
+instructions, and license. Test releases on clean target machines with Lightroom
+before publishing; CI cannot verify Lightroom or OS security dialogs.
 
 Wiki sources live in `docs/wiki`. `Project-README.md` is generated from the root
 README; run `bash scripts/build-wiki-pages.sh` after changing it. Keep all five
